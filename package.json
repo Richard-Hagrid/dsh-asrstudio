@@ -1,6 +1,6 @@
 {
   "name": "dsh-asrstudio",
-  "version": "0.3.0",
+  "version": "0.3.2",
   "description": "Transcribe audio and video in DeepSeek Harness through an ASRStudio MCP server, with a human-only /asr command for model status and cloud exposure.",
   "license": "MIT",
   "type": "module",

@@ -146,9 +146,66 @@ function locationLine(home, python) {
 }
 
 export function apply(ctx, config = {}) {
+  const row = config && typeof config === "object" ? config : {};
+  const state = { manager: null, withdraw: null, timer: null, failed: false };
+
   const locate = () => {
-    const home = resolveHome(config);
-    return { home, python: resolvePython(config, home) };
+    const home = resolveHome(row);
+    return { home, python: resolvePython(row, home) };
+  };
+
+  const stopPolling = () => {
+    if (state.timer) {
+      clearInterval(state.timer);
+      state.timer = null;
+    }
+  };
+
+  const positive = (value, fallback) => {
+    const number = Number(value);
+    return Number.isFinite(number) && number > 0 ? number : fallback;
+  };
+
+  // Registering is idempotent and may happen late: DSH often starts before the
+  // service has ever run, and the checkout marker appears only once it has.
+  const register = () => {
+    if (state.withdraw || state.failed || !state.manager) return false;
+    const { home, python } = locate();
+    if (!home) return false;
+    try {
+      state.withdraw = state.manager.register(SERVER_NAME, {
+        transport: "stdio",
+        command: python,
+        args: MCP_ARGS,
+        cwd: home,
+        env: {
+          PYTHONUTF8: "1",
+          PYTHONIOENCODING: "utf-8",
+          ASRSTUDIO_HOME: home,
+        },
+        startupTimeoutMs: STARTUP_TIMEOUT_MS,
+        toolCallTimeoutMs: TOOL_TIMEOUT_MS,
+      });
+    } catch {
+      state.failed = true; // a taken name or an invalid entry will not heal by retrying
+    }
+    stopPolling();
+    return Boolean(state.withdraw);
+  };
+
+  // Only the startup race needs waiting: DSH may boot seconds before the
+  // service writes its marker. Waiting is bounded so the plugin never holds a
+  // timer for the whole Host life; later arrivals use the triggers below.
+  const armBoundedPoll = () => {
+    if (state.timer || state.withdraw || state.failed) return;
+    const interval = positive(row.pollMs, 5000);
+    const windowMs = positive(row.pollWindowMs, 60000);
+    const startedAt = Date.now();
+    state.timer = setInterval(() => {
+      if (register()) return;
+      if (Date.now() - startedAt >= windowMs) stopPolling();
+    }, interval);
+    state.timer.unref?.(); // never keep the Host alive just to look for the checkout
   };
 
   ctx.commands.register({
@@ -156,6 +213,7 @@ export function apply(ctx, config = {}) {
     description: "ASRStudio: model status and MCP cloud exposure.",
     input: { hint: "status | cloud on | cloud off" },
     async handler({ rawInput }) {
+      register(); // "/asr" is the obvious first move when the tools are missing
       const { home, python } = locate();
       const info = serviceInfo(home);
       if (!info) {
@@ -171,19 +229,19 @@ export function apply(ctx, config = {}) {
       const argument = String(rawInput || "").trim().toLowerCase();
       try {
         if (argument === "" || argument === "status") {
-          const state = await call(info, "GET", "/api/models");
-          return { kind: "success", text: `${locationLine(home, python)}\n${formatStatus(state)}` };
+          const payload = await call(info, "GET", "/api/models");
+          return { kind: "success", text: `${locationLine(home, python)}\n${formatStatus(payload)}` };
         }
         const match = argument.match(/^cloud\s+(on|off)$/);
         if (match) {
           const enabled = match[1] === "on";
-          const state = await call(info, "POST", "/api/mcp/cloud", { enabled });
+          const payload = await call(info, "POST", "/api/mcp/cloud", { enabled });
           return {
             kind: "success",
             text:
               `MCP cloud ${enabled ? "enabled" : "disabled"}\n` +
               `${locationLine(home, python)}\n` +
-              formatStatus(state),
+              formatStatus(payload),
           };
         }
         return {
@@ -198,20 +256,19 @@ export function apply(ctx, config = {}) {
 
   // Optional: profiles without the MCP manager keep the command and stay quiet.
   ctx.inject(["mcpManager"], (scope) => {
-    const { home, python } = locate();
-    if (!home) return;
-    scope.mcpManager.register(SERVER_NAME, {
-      transport: "stdio",
-      command: python,
-      args: MCP_ARGS,
-      cwd: home,
-      env: {
-        PYTHONUTF8: "1",
-        PYTHONIOENCODING: "utf-8",
-        ASRSTUDIO_HOME: home,
-      },
-      startupTimeoutMs: STARTUP_TIMEOUT_MS,
-      toolCallTimeoutMs: TOOL_TIMEOUT_MS,
+    state.manager = scope.mcpManager;
+    if (!register()) armBoundedPoll();
+    scope.on("dispose", () => {
+      stopPolling();
+      state.manager = null;
+      state.withdraw = null; // a re-provided manager must be able to register again
     });
   });
+
+  // Triggers that need no timer: a new session is when the tools are wanted,
+  // and a profile reload is when a moved checkout usually lands.
+  if (typeof ctx.on === "function") {
+    ctx.on("session/created", () => register());
+    ctx.on("app-boot/config-reload", () => register());
+  }
 }

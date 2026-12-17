@@ -27,15 +27,32 @@ function checkout({ python = "", marker = false } = {}) {
 function makeCtx() {
   const commands = [];
   const registered = [];
+  const disposers = [];
+  const hostHandlers = new Map();
   const ctx = {
     commands: { register: (command) => commands.push(command) },
     inject: (deps, callback) => {
       assert.deepEqual(deps, ["mcpManager"]);
-      callback({ mcpManager: { register: (name, entry) => registered.push({ name, entry }) } });
+      callback({
+        mcpManager: { register: (name, entry) => registered.push({ name, entry }) },
+        on: (event, handler) => {
+          assert.equal(event, "dispose");
+          disposers.push(handler);
+        },
+      });
+    },
+    on: (event, handler) => {
+      if (!hostHandlers.has(event)) hostHandlers.set(event, []);
+      hostHandlers.get(event).push(handler);
     },
   };
-  return { ctx, commands, registered };
+  const emit = (event) => {
+    for (const handler of hostHandlers.get(event) || []) handler();
+  };
+  return { ctx, commands, registered, disposers, emit, hostHandlers };
 }
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 test("resolveHome ignores candidates that are not an ASRStudio checkout", () => {
   assert.equal(resolveHome({ projectRoot: join(BASE, "nope") }), "");
@@ -101,4 +118,82 @@ test("/asr explains how to make the checkout discoverable", async () => {
   const result = await commands[0].handler({ rawInput: "" });
   assert.equal(result.kind, "error");
   assert.match(result.text, /ASRStudio checkout not found/);
+});
+
+test("a checkout that appears after load is registered by the poll", async () => {
+  // DSH starts before the service has ever run; the marker lands later.
+  const previous = process.env.ASRSTUDIO_HOME;
+  delete process.env.ASRSTUDIO_HOME;
+  const { ctx, registered } = makeCtx();
+  apply(ctx, { projectRoot: join(BASE, "does-not-exist"), pollMs: 20 });
+  assert.equal(registered.length, 0);
+
+  const home = checkout();
+  process.env.ASRSTUDIO_HOME = home;
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(registered.length, 1);
+    assert.equal(registered[0].entry.cwd, home);
+  } finally {
+    if (previous === undefined) delete process.env.ASRSTUDIO_HOME;
+    else process.env.ASRSTUDIO_HOME = previous;
+  }
+});
+
+test("/asr registers the server once the checkout is known", async () => {
+  const home = checkout();
+  const { ctx, commands, registered } = makeCtx();
+  apply(ctx, { projectRoot: join(BASE, "does-not-exist") });
+  assert.equal(registered.length, 0);
+
+  // The command re-resolves on every call, so a moved marker heals it.
+  const previous = process.env.ASRSTUDIO_HOME;
+  process.env.ASRSTUDIO_HOME = home;
+  try {
+    const result = await commands[0].handler({ rawInput: "" });
+    assert.equal(result.kind, "error"); // no service in this checkout
+    assert.equal(registered.length, 1);
+    assert.equal(registered[0].entry.env.ASRSTUDIO_HOME, home);
+  } finally {
+    if (previous === undefined) delete process.env.ASRSTUDIO_HOME;
+    else process.env.ASRSTUDIO_HOME = previous;
+  }
+});
+
+test("the startup poll stops after its window", async () => {
+  const previous = process.env.ASRSTUDIO_HOME;
+  delete process.env.ASRSTUDIO_HOME;
+  const { ctx, registered } = makeCtx();
+  apply(ctx, { projectRoot: join(BASE, "does-not-exist"), pollMs: 10, pollWindowMs: 30 });
+
+  await delay(150); // the 30 ms window is long gone
+  const home = checkout();
+  process.env.ASRSTUDIO_HOME = home;
+  try {
+    await delay(80);
+    assert.equal(registered.length, 0, "a bounded poll must not keep running");
+  } finally {
+    if (previous === undefined) delete process.env.ASRSTUDIO_HOME;
+    else process.env.ASRSTUDIO_HOME = previous;
+  }
+});
+
+test("a new session registers a checkout that appeared later", async () => {
+  const previous = process.env.ASRSTUDIO_HOME;
+  delete process.env.ASRSTUDIO_HOME;
+  const { ctx, registered, emit, hostHandlers } = makeCtx();
+  apply(ctx, { projectRoot: join(BASE, "does-not-exist"), pollWindowMs: 1 });
+  assert.deepEqual([...hostHandlers.keys()].sort(), ["app-boot/config-reload", "session/created"]);
+  assert.equal(registered.length, 0);
+
+  const home = checkout();
+  process.env.ASRSTUDIO_HOME = home;
+  try {
+    emit("session/created");
+    assert.equal(registered.length, 1);
+    assert.equal(registered[0].entry.cwd, home);
+  } finally {
+    if (previous === undefined) delete process.env.ASRSTUDIO_HOME;
+    else process.env.ASRSTUDIO_HOME = previous;
+  }
 });
