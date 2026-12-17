@@ -11,7 +11,7 @@
 // checkout: this plugin translates no protocol itself, loads no model and never
 // starts the service. It registers the server with @deepseek-ai/dsh-mcp-manager,
 // which owns reconnects and the connection status shown in DSH.
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -20,18 +20,8 @@ export const inject = ["commands"];
 
 /** serverName DSH uses for the tools: `mcp__asrstudio__<tool>`. */
 const SERVER_NAME = "asrstudio";
-/**
- * Markers a running service writes; see `service/runtime.py:write_home_file`.
- * The per-user application-data copy comes first because some machines refuse
- * to create `.asrstudio` directly under the profile root.
- */
-function markerPaths() {
-  const paths = [];
-  const localAppData = (process.env.LOCALAPPDATA || "").trim();
-  if (localAppData) paths.push(join(localAppData, "ASRStudio", "home"));
-  paths.push(join(homedir(), ".asrstudio", "home"));
-  return paths;
-}
+/** Marker a running service writes; see `service/runtime.py:write_home_file`. */
+const HOME_MARKER = join(homedir(), ".asrstudio", "home");
 const MCP_ARGS = ["-m", "sensevoice_batch.mcp_stdio"];
 /** A cold model start is 21–27 s, and the MCP poller reports within 2 s. */
 const STARTUP_TIMEOUT_MS = 45000;
@@ -54,20 +44,12 @@ function readJson(path) {
   }
 }
 
-function markerHome() {
-  for (const path of markerPaths()) {
-    const value = readText(path);
-    if (value) return value;
-  }
-  return "";
-}
-
 /**
  * The ASRStudio checkout, or "" when it cannot be located.
  * @param {{ projectRoot?: string }} config the plugin row's config.
  */
 export function resolveHome(config = {}) {
-  const candidates = [config?.projectRoot, process.env.ASRSTUDIO_HOME, markerHome()];
+  const candidates = [config?.projectRoot, process.env.ASRSTUDIO_HOME, readText(HOME_MARKER)];
   for (const value of candidates) {
     const home = typeof value === "string" ? value.trim() : "";
     if (home && existsSync(join(home, "src", "sensevoice_batch"))) return home;
@@ -163,9 +145,35 @@ function locationLine(home, python) {
   return `checkout: ${home || "not found"} | python: ${python}`;
 }
 
+/**
+ * Where the plugin records its own state so a human — or an agent driving the
+ * same session — can read what it resolved without typing a command.
+ * The checkout copy is preferred; the temp copy covers "no checkout" runs.
+ */
+function statePaths(home) {
+  const paths = [];
+  if (home) paths.push(join(home, "runtime", "dsh-plugin-state.json"));
+  const temp = (process.env.TEMP || process.env.TMP || "").trim();
+  if (temp) paths.push(join(temp, "dsh-asrstudio-state.json"));
+  return paths;
+}
+
+function writeStateFile(home, payload) {
+  const text = JSON.stringify(payload, null, 2);
+  for (const path of statePaths(home)) {
+    try {
+      writeFileSync(path, text, "utf8");
+      return path;
+    } catch {
+      /* try the next candidate */
+    }
+  }
+  return "";
+}
+
 export function apply(ctx, config = {}) {
   const row = config && typeof config === "object" ? config : {};
-  const state = { manager: null, withdraw: null, timer: null, failed: false };
+  const state = { manager: null, withdraw: null, timer: null, failed: false, error: "" };
 
   const locate = () => {
     const home = resolveHome(row);
@@ -200,15 +208,66 @@ export function apply(ctx, config = {}) {
           PYTHONUTF8: "1",
           PYTHONIOENCODING: "utf-8",
           ASRSTUDIO_HOME: home,
+          // Diagnostic pass-through: the bisection switch must reach the child.
+          ...(process.env.SENSEVOICE_MCP_ALWAYS_TOOLS
+            ? { SENSEVOICE_MCP_ALWAYS_TOOLS: process.env.SENSEVOICE_MCP_ALWAYS_TOOLS }
+            : {}),
         },
         startupTimeoutMs: STARTUP_TIMEOUT_MS,
         toolCallTimeoutMs: TOOL_TIMEOUT_MS,
       });
-    } catch {
+      state.error = "";
+    } catch (error) {
       state.failed = true; // a taken name or an invalid entry will not heal by retrying
+      state.error = String(error && error.message ? error.message : error);
     }
     stopPolling();
+    record();
     return Boolean(state.withdraw);
+  };
+
+  // Everything bisection needs to know, in one object: what was checked, what
+  // was resolved, whether registration happened, and the manager's own view.
+  const describe = () => {
+    const { home, python } = locate();
+    const markers = [HOME_MARKER].map((path) => ({
+      path,
+      exists: existsSync(path),
+      content: readText(path),
+    }));
+    let servers = [];
+    try {
+      servers = state.manager
+        ? state.manager.list().filter((server) => server.name === SERVER_NAME)
+        : [];
+    } catch (error) {
+      servers = [{ error: String(error && error.message ? error.message : error) }];
+    }
+    return {
+      time: new Date().toISOString(),
+      process: { pid: process.pid, execPath: process.execPath },
+      checkout: home,
+      python,
+      markers,
+      env: {
+        ASRSTUDIO_HOME: process.env.ASRSTUDIO_HOME || "",
+        ASRSTUDIO_PYTHON: process.env.ASRSTUDIO_PYTHON || "",
+        SENSEVOICE_MCP_ALWAYS_TOOLS: process.env.SENSEVOICE_MCP_ALWAYS_TOOLS || "",
+      },
+      manager: {
+        present: Boolean(state.manager),
+        registered: Boolean(state.withdraw),
+        failed: state.failed,
+        error: state.error,
+      },
+      servers,
+    };
+  };
+
+  const record = () => {
+    const snapshot = describe();
+    const path = writeStateFile(snapshot.checkout, snapshot);
+    return path;
   };
 
   // Only the startup race needs waiting: DSH may boot seconds before the
@@ -229,22 +288,35 @@ export function apply(ctx, config = {}) {
   ctx.commands.register({
     name: "asr",
     description: "ASRStudio: model status and MCP cloud exposure.",
-    input: { hint: "status | cloud on | cloud off" },
+    input: { hint: "status | debug | cloud on | cloud off" },
     async handler({ rawInput }) {
       register(); // "/asr" is the obvious first move when the tools are missing
       const { home, python } = locate();
+      const argument = String(rawInput || "").trim().toLowerCase();
+
+      // Bisection aid: the same facts the human sees, as JSON on disk too, so
+      // an agent in this session can read them without a human typing.
+      if (argument === "debug") {
+        const snapshot = describe();
+        const path = writeStateFile(snapshot.checkout, snapshot);
+        return {
+          kind: "success",
+          text: `${JSON.stringify(snapshot, null, 2)}\n\nstate file: ${path || "(none writable)"}`,
+        };
+      }
+
       const info = serviceInfo(home);
       if (!info) {
+        record();
         return {
           kind: "error",
           text:
             (home
               ? `ASRStudio service is not running in ${home}.`
               : "ASRStudio checkout not found: set ASRSTUDIO_HOME, or start the service once so %USERPROFILE%\\.asrstudio\\home is written.") +
-            " Start it with scripts\\run_gui.ps1, then load models in the GUI.",
+            " Start it with scripts\\run_gui.ps1, then load models in the GUI. (/asr debug shows what was checked.)",
         };
       }
-      const argument = String(rawInput || "").trim().toLowerCase();
       try {
         if (argument === "" || argument === "status") {
           const payload = await call(info, "GET", "/api/models");
@@ -264,7 +336,7 @@ export function apply(ctx, config = {}) {
         }
         return {
           kind: "error",
-          text: "usage: /asr [status | cloud on | cloud off]",
+          text: "usage: /asr [status | debug | cloud on | cloud off]",
         };
       } catch (error) {
         return { kind: "error", text: String(error && error.message ? error.message : error) };
@@ -289,4 +361,7 @@ export function apply(ctx, config = {}) {
     ctx.on("session/created", () => register());
     ctx.on("app-boot/config-reload", () => register());
   }
+
+  // Leave a first snapshot even if nothing ever runs the command.
+  record();
 }

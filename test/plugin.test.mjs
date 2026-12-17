@@ -5,7 +5,7 @@
 //
 //   node --test test/
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -13,10 +13,12 @@ import { apply, resolveHome, resolvePython } from "../index.js";
 
 const BASE = process.env.ASRSTUDIO_TEST_DIR || process.cwd();
 
-// Keep marker lookups inside the test sandbox: a real service on this machine
-// writes one, and the resolver must be judged on the fixtures only.
+// Keep every lookup inside the sandbox: a real service marker, a real DSH temp
+// directory, or a real %LOCALAPPDATA% would otherwise decide the assertions.
 process.env.USERPROFILE = mkdtempSync(join(BASE, "home-"));
 process.env.LOCALAPPDATA = mkdtempSync(join(BASE, "localappdata-"));
+process.env.TEMP = mkdtempSync(join(BASE, "temp-"));
+process.env.TMP = process.env.TEMP;
 
 function checkout({ python = "", marker = false } = {}) {
   const home = mkdtempSync(join(BASE, "asrstudio-"));
@@ -39,7 +41,10 @@ function makeCtx() {
     inject: (deps, callback) => {
       assert.deepEqual(deps, ["mcpManager"]);
       callback({
-        mcpManager: { register: (name, entry) => registered.push({ name, entry }) },
+        mcpManager: {
+          register: (name, entry) => registered.push({ name, entry }),
+          list: () => [],
+        },
         on: (event, handler) => {
           assert.equal(event, "dispose");
           disposers.push(handler);
@@ -61,20 +66,6 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 test("resolveHome ignores candidates that are not an ASRStudio checkout", () => {
   assert.equal(resolveHome({ projectRoot: join(BASE, "nope") }), "");
-});
-
-test("resolveHome follows the per-user marker under LOCALAPPDATA", () => {
-  const home = checkout();
-  const local = mkdtempSync(join(BASE, "localappdata-"));
-  mkdirSync(join(local, "ASRStudio"), { recursive: true });
-  writeFileSync(join(local, "ASRStudio", "home"), home);
-  const previous = process.env.LOCALAPPDATA;
-  process.env.LOCALAPPDATA = local;
-  try {
-    assert.equal(resolveHome({}), home);
-  } finally {
-    process.env.LOCALAPPDATA = previous;
-  }
 });
 
 test("resolveHome prefers the row config over the environment", () => {
@@ -215,4 +206,23 @@ test("a new session registers a checkout that appeared later", async () => {
     if (previous === undefined) delete process.env.ASRSTUDIO_HOME;
     else process.env.ASRSTUDIO_HOME = previous;
   }
+});
+
+test("/asr debug reports what was checked and writes a state file", async () => {
+  const home = checkout();
+  const { ctx, commands } = makeCtx();
+  apply(ctx, { projectRoot: home });
+  const result = await commands[0].handler({ rawInput: "debug" });
+  assert.equal(result.kind, "success");
+  const snapshot = JSON.parse(result.text.split("\n\nstate file:")[0]);
+  assert.equal(snapshot.checkout, home);
+  assert.equal(snapshot.manager.present, true);
+  assert.equal(snapshot.manager.registered, true);
+  assert.ok(Array.isArray(snapshot.markers));
+  assert.match(result.text, /state file: .*dsh-plugin-state\.json/);
+
+  const stateFile = join(home, "runtime", "dsh-plugin-state.json");
+  assert.equal(existsSync(stateFile), true);
+  const written = JSON.parse(readFileSync(stateFile, "utf8"));
+  assert.equal(written.checkout, home);
 });
