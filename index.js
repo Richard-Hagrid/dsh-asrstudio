@@ -20,8 +20,18 @@ export const inject = ["commands"];
 
 /** serverName DSH uses for the tools: `mcp__asrstudio__<tool>`. */
 const SERVER_NAME = "asrstudio";
-/** Marker a running service writes; see `service/runtime.py:write_home_file`. */
-const HOME_MARKER = join(homedir(), ".asrstudio", "home");
+/**
+ * Markers a running service writes; see `service/runtime.py:write_home_file`.
+ * The per-user application-data copy comes first because some machines refuse
+ * to create `.asrstudio` directly under the profile root.
+ */
+function markerPaths() {
+  const paths = [];
+  const localAppData = (process.env.LOCALAPPDATA || "").trim();
+  if (localAppData) paths.push(join(localAppData, "ASRStudio", "home"));
+  paths.push(join(homedir(), ".asrstudio", "home"));
+  return paths;
+}
 const MCP_ARGS = ["-m", "sensevoice_batch.mcp_stdio"];
 /** A cold model start is 21–27 s, and the MCP poller reports within 2 s. */
 const STARTUP_TIMEOUT_MS = 45000;
@@ -44,12 +54,20 @@ function readJson(path) {
   }
 }
 
+function markerHome() {
+  for (const path of markerPaths()) {
+    const value = readText(path);
+    if (value) return value;
+  }
+  return "";
+}
+
 /**
  * The ASRStudio checkout, or "" when it cannot be located.
  * @param {{ projectRoot?: string }} config the plugin row's config.
  */
 export function resolveHome(config = {}) {
-  const candidates = [config?.projectRoot, process.env.ASRSTUDIO_HOME, readText(HOME_MARKER)];
+  const candidates = [config?.projectRoot, process.env.ASRSTUDIO_HOME, markerHome()];
   for (const value of candidates) {
     const home = typeof value === "string" ? value.trim() : "";
     if (home && existsSync(join(home, "src", "sensevoice_batch"))) return home;

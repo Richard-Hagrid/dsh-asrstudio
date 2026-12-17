@@ -13,6 +13,11 @@ import { apply, resolveHome, resolvePython } from "../index.js";
 
 const BASE = process.env.ASRSTUDIO_TEST_DIR || process.cwd();
 
+// Keep marker lookups inside the test sandbox: a real service on this machine
+// writes one, and the resolver must be judged on the fixtures only.
+process.env.USERPROFILE = mkdtempSync(join(BASE, "home-"));
+process.env.LOCALAPPDATA = mkdtempSync(join(BASE, "localappdata-"));
+
 function checkout({ python = "", marker = false } = {}) {
   const home = mkdtempSync(join(BASE, "asrstudio-"));
   mkdirSync(join(home, "src", "sensevoice_batch"), { recursive: true });
@@ -56,6 +61,20 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 test("resolveHome ignores candidates that are not an ASRStudio checkout", () => {
   assert.equal(resolveHome({ projectRoot: join(BASE, "nope") }), "");
+});
+
+test("resolveHome follows the per-user marker under LOCALAPPDATA", () => {
+  const home = checkout();
+  const local = mkdtempSync(join(BASE, "localappdata-"));
+  mkdirSync(join(local, "ASRStudio"), { recursive: true });
+  writeFileSync(join(local, "ASRStudio", "home"), home);
+  const previous = process.env.LOCALAPPDATA;
+  process.env.LOCALAPPDATA = local;
+  try {
+    assert.equal(resolveHome({}), home);
+  } finally {
+    process.env.LOCALAPPDATA = previous;
+  }
 });
 
 test("resolveHome prefers the row config over the environment", () => {
