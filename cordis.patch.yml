@@ -1,0 +1,17 @@
+# dsh-asrstudio carries no absolute paths on purpose: the same file installs on
+# any machine. The plugin locates the ASRStudio checkout at runtime
+# (row config -> ASRSTUDIO_HOME -> %USERPROFILE%\.asrstudio\home, written by a
+# running service) and registers `python -m sensevoice_batch.mcp_stdio` with
+# @deepseek-ai/dsh-mcp-manager.
+#
+# Point at a specific checkout without touching the environment by overriding
+# this row in the profile's own cordis.patch.yml:
+#
+#   - id: asrstudio-command
+#     name: 'dsh-asrstudio'
+#     config:
+#       projectRoot: 'D:\ASRStudio'
+#       python: 'D:\ASRStudio\.venv\Scripts\python.exe'
+- insert:
+    - id: asrstudio-command
+      name: 'dsh-asrstudio'

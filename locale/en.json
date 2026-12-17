@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "ASRStudio transcription",
+    "description": "Transcribe audio or video with the local ASRStudio over MCP. The plugin finds the ASRStudio checkout itself; models are loaded manually in the GUI and tools appear only once a model is ready. A human-only /asr command reports status and toggles cloud exposure.",
+    "detail": "docs/DETAIL.md"
+  }
+}

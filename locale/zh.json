@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "ASRStudio 转写",
+    "description": "通过 MCP 调用本机 ASRStudio，把音频或视频转成文字；自动定位 ASRStudio checkout，模型在 GUI 手动加载，加载后才出现工具。附带 /asr 命令查看状态与控制云端暴露。",
+    "detail": "docs/DETAIL.md"
+  }
+}

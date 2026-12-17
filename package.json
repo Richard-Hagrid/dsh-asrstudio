@@ -1,0 +1,38 @@
+{
+  "name": "dsh-asrstudio",
+  "version": "0.3.0",
+  "description": "Transcribe audio and video in DeepSeek Harness through an ASRStudio MCP server, with a human-only /asr command for model status and cloud exposure.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "dsh": ">=0.3.0-rc.3"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "mcp",
+    "asr",
+    "speech-to-text",
+    "sensevoice",
+    "qwen3"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ]
+}
